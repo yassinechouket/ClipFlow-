@@ -1,0 +1,27 @@
+[package]
+name = "clipflow-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+# HTTP server and routing
+axum = "0.8"
+# Async runtime
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+# Per-request logging middleware
+tower-http = { version = "0.7", features = ["trace"] }
+# PostgreSQL access (queries and migrations come in later milestones)
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+# Redis client with an auto-reconnecting async connection
+redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
+# Structured logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# JSON responses
+serde = { version = "1", features = ["derive"] }
+# Error types
+thiserror = "2"
+# Loads .env during local development
+dotenvy = "0.15"
