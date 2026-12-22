@@ -3,6 +3,123 @@
 ClipFlow is a modular monolith: one Rust codebase that will later run as two processes
 (the HTTP API and a background publishing worker), one PostgreSQL database, one Redis.
 
+## Diagrams
+
+The project at a glance, as built today (Milestone 2). The sections below explain why.
+Update these diagrams in the same change as the code they describe.
+
+### The whole system
+
+```mermaid
+flowchart LR
+    browser["Browser"]
+    next["Next.js frontend<br/>localhost:3000"]
+    api["Rust API (Axum)<br/>127.0.0.1:8080"]
+    pg[("PostgreSQL<br/>users, sessions")]
+    redis[("Redis<br/>health check only for now")]
+
+    browser -->|"pages and /api/*"| next
+    next -->|"proxies /api/health and /api/v1/*"| api
+    api -->|SQL| pg
+    api -->|PING| redis
+```
+
+### Pages and endpoints
+
+```mermaid
+flowchart LR
+    subgraph pages["Frontend pages"]
+        home["/"]
+        register["/register"]
+        login["/login"]
+        dashboard["/dashboard"]
+    end
+    subgraph endpoints["API endpoints"]
+        health["GET /health"]
+        reg["POST /api/v1/auth/register"]
+        log["POST /api/v1/auth/login"]
+        me["GET /api/v1/auth/me"]
+        out["POST /api/v1/auth/logout"]
+    end
+
+    home --> health
+    register --> reg
+    register --> log
+    login --> log
+    dashboard --> me
+    dashboard --> out
+```
+
+### Backend modules
+
+An arrow means "uses". `config`, `logging` and `error` are left out to keep it readable.
+
+```mermaid
+flowchart TD
+    main["main.rs<br/>start, serve, shut down"]
+    api["api<br/>routes and handlers"]
+    middleware["middleware<br/>current user, origin check"]
+    security["security<br/>passwords, session tokens"]
+    database["database<br/>all SQL"]
+    domain["domain<br/>User, Email"]
+
+    main --> api
+    main --> database
+    api --> middleware
+    api --> security
+    api --> database
+    api --> domain
+    middleware --> security
+    middleware --> database
+    database --> domain
+```
+
+### Logging in, then opening the dashboard
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as API (through the Next.js proxy)
+    participant D as PostgreSQL
+
+    B->>A: POST /api/v1/auth/login (email, password)
+    A->>A: check Origin
+    A->>D: find user by email
+    D-->>A: user and Argon2id hash
+    A->>A: verify password, make random token
+    A->>D: store SHA-256 of the token
+    A-->>B: 200 and HttpOnly session cookie
+
+    B->>A: GET /api/v1/auth/me (cookie)
+    A->>D: find unexpired session by token hash
+    alt session found
+        A-->>B: 200 and the user
+    else no session
+        A-->>B: 401, the page goes to /login
+    end
+```
+
+### Database
+
+```mermaid
+erDiagram
+    users ||--o{ user_sessions : has
+    users {
+        uuid id PK
+        text email UK
+        text password_hash
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    user_sessions {
+        uuid id PK
+        uuid user_id FK
+        bytea session_token_hash UK
+        timestamptz expires_at
+        timestamptz created_at
+    }
+```
+
 ## Backend modules
 
 Each module hides as much as it can behind a small interface.
