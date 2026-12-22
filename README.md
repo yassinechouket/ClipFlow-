@@ -13,7 +13,7 @@ authentication or business logic yet.
 | Tool | Version | Used for |
 | --- | --- | --- |
 | [Rust](https://rustup.rs) (stable, via rustup) | 1.94 or newer | the API |
-| [Node.js](https://nodejs.org) | 20.9 or newer (tested on 22) | the frontend |
+| [Node.js](https://nodejs.org) | 20.19+, 22.13+ or 24+ (tested on 22) | the frontend |
 | [Docker](https://docs.docker.com/get-docker/) with Compose v2 | Docker Desktop on Windows/macOS | PostgreSQL and Redis |
 
 ## Project structure
@@ -24,8 +24,9 @@ authentication or business logic yet.
 │   ├── Cargo.toml
 │   ├── migrations/          SQLx migrations (empty until the first schema)
 │   └── src/
-│       ├── main.rs          startup: config, logging, connect, serve, graceful shutdown
-│       ├── config.rs        reads environment variables into Config
+│       ├── main.rs          startup order, serving and graceful shutdown
+│       ├── config.rs        loads .env and reads environment variables into Config
+│       ├── logging.rs       log format and RUST_LOG filter
 │       ├── error.rs         ServerError (fatal) and ApiError (JSON error responses)
 │       ├── api/             router and HTTP handlers (GET /health)
 │       └── database/        DataStores: PostgreSQL pool + Redis connection, health probes
@@ -37,7 +38,7 @@ authentication or business logic yet.
 ├── docs/
 │   └── architecture.md      design decisions for this milestone
 ├── docker-compose.yml       PostgreSQL and Redis for development
-├── .env.example             every variable, with placeholder values
+├── .env.example             Compose and API variables, with placeholder values
 └── README.md
 ```
 
@@ -63,7 +64,7 @@ letters and digits are simplest: other characters must be percent-encoded in the
 docker compose up -d
 ```
 
-Check that both are `healthy` (takes a few seconds):
+Wait until both are `healthy` (takes a few seconds) before starting the API:
 
 ```powershell
 docker compose ps
@@ -82,7 +83,8 @@ cargo run
 
 The API reads `.env` from the repository root (it searches parent folders), connects to
 PostgreSQL and Redis, and refuses to start if either is unreachable. When it is ready it
-logs `ClipFlow API listening address=127.0.0.1:8080`. Stop it with Ctrl+C.
+logs `ClipFlow API listening address=127.0.0.1:8080`. It then logs one line per request, with
+the path but not the query string. Stop it with Ctrl+C.
 
 ### 4. Run the frontend
 
@@ -145,7 +147,7 @@ npm run build
 
 ## Environment variables
 
-All live in the root `.env` (template: `.env.example`).
+Compose and the API read these from the root `.env` (template: `.env.example`).
 
 | Variable | Read by | Required | Default | Meaning |
 | --- | --- | --- | --- | --- |
@@ -159,7 +161,7 @@ All live in the root `.env` (template: `.env.example`).
 | `API_PORT` | API | no | `8080` | port the API listens on |
 | `DATABASE_URL` | API | yes | | `postgres://USER:PASSWORD@127.0.0.1:5432/DB` |
 | `REDIS_URL` | API | yes | | `redis://:PASSWORD@127.0.0.1:6379` |
-| `RUST_LOG` | API | no | `clipflow_api=info,tower_http=info,warn` | log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)) |
+| `RUST_LOG` | API | no | `clipflow_api=info,tower_http=info,warn` | log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)); an invalid value is reported and the default is used |
 
 The frontend has one optional variable, set in `frontend/.env.local` (template:
 `frontend/.env.example`):
@@ -178,9 +180,14 @@ can be configured from the environment alone, without a `.env` file.
 
 - **`environment variable DATABASE_URL is required but not set`**: there is no `.env` in
   the repository root (or in `backend/`), or the variable is missing from it.
-- **`could not connect to PostgreSQL` / `could not connect to Redis`**: run
+- **`could not read .env file: a line is not valid NAME=value syntax`**: put quotes around
+  values that contain spaces. The line itself is not shown, because it may hold a password.
+- **`could not connect to PostgreSQL` / `could not connect to Redis`**: the message ends with
+  the cause, such as a refused connection or a wrong password. Run
   `docker compose ps`; check that the passwords in the URLs match the ones Compose uses.
   PostgreSQL only applies `POSTGRES_*` on the very first start: if you change them later,
   either change the user in PostgreSQL or reset with `docker compose down -v`.
 - **Port already in use**: change `API_PORT`, `POSTGRES_PORT` or `REDIS_PORT` in `.env`
-  (and the port in the matching URL).
+  (and the port in the matching URL). After changing `API_PORT`, also set `BACKEND_URL` in
+  `frontend/.env.local` and restart the frontend, or the homepage shows the API as not
+  reachable.

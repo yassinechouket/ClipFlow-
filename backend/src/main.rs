@@ -5,27 +5,26 @@ mod api;
 mod config;
 mod database;
 mod error;
+mod logging;
 
 use std::process::ExitCode;
 
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
 
 use crate::{config::Config, database::DataStores, error::ServerError};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // A .env file is optional: outside local development, variables come from the environment.
-    let dotenv = dotenvy::dotenv();
-    init_tracing();
-    if let Err(err) = dotenv
-        && !err.not_found()
-    {
-        tracing::error!(error = %err, "could not read .env file");
-        return ExitCode::FAILURE;
-    }
+    // Logging starts after .env is loaded, so RUST_LOG can be set there; a .env
+    // problem is reported once logging works.
+    let dotenv = config::load_dotenv();
+    logging::init();
+    let result = match dotenv {
+        Ok(()) => run().await,
+        Err(err) => Err(err.into()),
+    };
 
-    match run().await {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(error = %err, "ClipFlow API stopped with an error");
@@ -55,12 +54,6 @@ async fn run() -> Result<(), ServerError> {
 
     tracing::info!("ClipFlow API shut down");
     Ok(())
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("clipflow_api=info,tower_http=info,warn"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
 /// Resolves on Ctrl+C, or on SIGTERM where it exists (containers, systemd).

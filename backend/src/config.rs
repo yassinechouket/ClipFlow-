@@ -1,5 +1,7 @@
 //! Runtime configuration, read once at startup from environment variables.
 
+use std::num::NonZeroU16;
+
 use thiserror::Error;
 
 /// Holds connection URLs that contain credentials: never log it whole.
@@ -16,10 +18,32 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("environment variable {name} is invalid: {reason}")]
     Invalid { name: &'static str, reason: String },
+    #[error("could not read .env file: {0}")]
+    Dotenv(String),
 }
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8080;
+
+/// Loads a `.env` file from the working directory or a parent folder into the
+/// environment. The file is optional: outside local development, variables come
+/// from the environment itself.
+pub fn load_dotenv() -> Result<(), ConfigError> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(err) if err.not_found() => Ok(()),
+        Err(err) => Err(dotenv_error(&err)),
+    }
+}
+
+/// dotenvy quotes the offending line in its message; that line can hold a password,
+/// so only the kind of problem is kept.
+fn dotenv_error(err: &dotenvy::Error) -> ConfigError {
+    ConfigError::Dotenv(match err {
+        dotenvy::Error::Io(err) => err.to_string(),
+        _ => "a line is not valid NAME=value syntax (quote values that contain spaces)".to_owned(),
+    })
+}
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -34,10 +58,14 @@ impl Config {
 
         let api_port = match get("API_PORT") {
             None => DEFAULT_PORT,
-            Some(raw) => raw.trim().parse().map_err(|_| ConfigError::Invalid {
-                name: "API_PORT",
-                reason: format!("expected a port number (1-65535), got {raw:?}"),
-            })?,
+            Some(raw) => raw
+                .trim()
+                .parse::<NonZeroU16>()
+                .map_err(|_| ConfigError::Invalid {
+                    name: "API_PORT",
+                    reason: format!("expected a port number (1-65535), got {raw:?}"),
+                })?
+                .get(),
         };
 
         Ok(Self {
@@ -112,5 +140,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_port_zero() {
+        let mut vars = REQUIRED.to_vec();
+        vars.push(("API_PORT", "0"));
+        let err = config_from(&vars).err();
+        assert!(matches!(
+            err,
+            Some(ConfigError::Invalid {
+                name: "API_PORT",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_malformed_dotenv_line_never_appears_in_the_error() {
+        let file = "POSTGRES_PASSWORD=canary-pass word";
+        let err = dotenvy::from_read_iter(file.as_bytes())
+            .find_map(Result::err)
+            .expect("an unquoted space is malformed");
+        assert!(!dotenv_error(&err).to_string().contains("canary-pass"));
     }
 }

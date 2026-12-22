@@ -14,6 +14,9 @@ use thiserror::Error;
 
 use crate::config::Config;
 
+/// How long connecting to a store may take at startup.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a health probe may take before the store counts as down.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -90,5 +93,37 @@ async fn probe<E: std::fmt::Display>(
             tracing::warn!(store, timeout = ?PROBE_TIMEOUT, "health probe timed out");
             Status::Down
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address on which nothing listens.
+    fn closed_address() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_refused_postgres_connection_is_reported_as_refused() {
+        let url = format!("postgres://user:pass@{}/db", closed_address());
+        let err = postgres::connect(&url).await.unwrap_err();
+        assert!(
+            matches!(&err, ConnectError::Postgres(sqlx::Error::Io(io))
+                if io.kind() == std::io::ErrorKind::ConnectionRefused),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_redis_connection_is_reported_as_refused() {
+        let url = format!("redis://{}", closed_address());
+        let err = redis_client::connect(&url).await.err().unwrap();
+        assert!(
+            matches!(&err, ConnectError::Redis(redis) if redis.is_connection_refusal()),
+            "{err}"
+        );
     }
 }

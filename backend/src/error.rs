@@ -32,6 +32,8 @@ pub enum ServerError {
 pub enum ApiError {
     #[error("no route matches this path")]
     NotFound,
+    #[error("this path does not support this method")]
+    MethodNotAllowed,
 }
 
 #[derive(Serialize)]
@@ -44,6 +46,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            ApiError::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
         };
         let body = ErrorBody {
             error: code,

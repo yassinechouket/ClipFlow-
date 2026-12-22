@@ -9,12 +9,13 @@ Each module hides as much as it can behind a small interface.
 
 | Module | Interface | What it hides |
 | --- | --- | --- |
-| `config` | `Config::from_env() -> Result<Config, ConfigError>` | variable names, defaults, parsing and validation |
+| `config` | `load_dotenv()`, `Config::from_env() -> Result<Config, ConfigError>` | variable names, defaults, parsing and validation |
+| `logging` | `init()` | log format, default filter, handling of an invalid `RUST_LOG` |
 | `database` | `DataStores::connect(&Config)`, `DataStores::health()` | pool settings, Redis reconnects, timeouts, probe queries |
 | `api` | `router(DataStores) -> Router` | routes, middleware, handlers, response shapes |
-| `error` | `ServerError`, `ApiError` | how failures are worded, logged and turned into HTTP responses |
+| `error` | `ServerError`, `ApiError` | how fatal errors are grouped, and how client errors become JSON responses |
 
-`main.rs` only wires these together: it holds no logic of its own.
+`main.rs` wires these together: startup order, serving, and graceful shutdown.
 
 ### Decisions
 
@@ -28,6 +29,11 @@ Each module hides as much as it can behind a small interface.
   unreachable or misconfigured, so a bad `.env` is caught immediately. Once running, a store
   that goes down is reported by `/health` (503, `degraded`) instead of crashing the process,
   and connections recover on their own.
+- **Startup checks use one plain connection per store.** The PostgreSQL pool and the Redis
+  auto-reconnecting connection both retry failures, which hides the cause (a refused
+  connection was reported as a timeout). They are only opened once the plain check succeeds.
+- **Logs leave out values that can be secret.** Request logs leave out the query string, which will carry
+  OAuth codes, and `.env` errors do not quote the offending line.
 - **`/health` reports dependencies.** It returns the same JSON body on 200 and 503 so
   clients (the frontend, a load balancer, an uptime check) parse one shape. Probe errors are
   logged on the server, never returned to the client.
@@ -35,7 +41,7 @@ Each module hides as much as it can behind a small interface.
   a map. No test touches the process environment.
 - **No migrations run at startup.** `backend/migrations/` exists for `sqlx-cli`, but the
   milestone creates no tables, including SQLx's own bookkeeping table.
-- **Folders only where there are several files.** `config.rs` and `error.rs` are single
+- **Folders only where there are several files.** `config.rs`, `logging.rs` and `error.rs` are single
   files; `api/` and `database/` are folders because they have submodules. The `domain/`
   folder from the milestone brief is left out until the first domain type exists (an empty
   module would only add noise).

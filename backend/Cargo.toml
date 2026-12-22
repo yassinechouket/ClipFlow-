@@ -25,3 +25,7 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Loads .env during local development
 dotenvy = "0.15"
+
+[dev-dependencies]
+# Sends requests to the router in tests, without opening a port
+tower = { version = "0.5", features = ["util"] }

@@ -1,18 +1,24 @@
-use std::time::Duration;
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions, postgres::PgPoolOptions};
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use super::{CONNECT_TIMEOUT, ConnectError};
 
-use super::ConnectError;
-
-/// Opens the pool; `connect` establishes one connection, so a bad URL,
-/// wrong credentials or an unreachable server fail here, at startup.
+/// Proves the server is reachable and accepts the credentials, then opens the pool.
+///
+/// The check uses one plain connection because the pool retries a refused
+/// connection until it times out, and then reports only the timeout.
 pub(super) async fn connect(url: &str) -> Result<PgPool, ConnectError> {
-    PgPoolOptions::new()
-        .max_connections(10)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(url)
+    let options: PgConnectOptions = url.parse().map_err(ConnectError::Postgres)?;
+
+    let check = async { PgConnection::connect_with(&options).await?.close().await };
+    tokio::time::timeout(CONNECT_TIMEOUT, check)
         .await
-        .map_err(ConnectError::Postgres)
+        .map_err(|_| ConnectError::Timeout("PostgreSQL"))?
+        .map_err(ConnectError::Postgres)?;
+
+    Ok(PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(CONNECT_TIMEOUT)
+        .connect_lazy_with(options))
 }
 
 pub(super) async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
