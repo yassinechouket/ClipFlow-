@@ -1,17 +1,20 @@
 //! ClipFlow API entry point: load configuration, connect to the data stores,
-//! serve HTTP until a shutdown signal arrives.
+//! migrate the database, serve HTTP until a shutdown signal arrives.
 
 mod api;
 mod config;
 mod database;
+mod domain;
 mod error;
 mod logging;
+mod middleware;
+mod security;
 
 use std::process::ExitCode;
 
 use tokio::net::TcpListener;
 
-use crate::{config::Config, database::DataStores, error::ServerError};
+use crate::{api::AppState, config::Config, database::DataStores, error::ServerError};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -36,7 +39,8 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), ServerError> {
     let config = Config::from_env()?;
     let stores = DataStores::connect(&config).await?;
-    let app = api::router(stores);
+    stores.migrate().await?;
+    let app = api::router(AppState::new(stores, config.frontend_origin));
 
     let address = format!("{}:{}", config.api_host, config.api_port);
     let listener = TcpListener::bind(&address)

@@ -1,15 +1,73 @@
 //! HTTP interface: routes, middleware and handlers.
 
+mod auth;
 mod health;
 
-use axum::{Router, extract::Request, routing::get};
-use tower_http::trace::{DefaultOnResponse, TraceLayer};
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Request},
+    http::{Method, header},
+    middleware::from_fn_with_state,
+    routing::get,
+};
+use tower_http::{
+    cors::CorsLayer,
+    trace::{DefaultOnResponse, TraceLayer},
+};
 use tracing::{Level, Span};
 
-use crate::{database::DataStores, error::ApiError};
+use crate::{
+    config::FrontendOrigin, database::DataStores, error::ApiError,
+    middleware::origin::require_frontend_origin, security::session::SessionCookie,
+};
 
-pub fn router(stores: DataStores) -> Router {
-    with_defaults(Router::new().route("/health", get(health::health))).with_state(stores)
+/// Every JSON body so far is a small form.
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// What handlers and extractors share.
+#[derive(Clone)]
+pub struct AppState {
+    pub stores: DataStores,
+    pub session_cookie: SessionCookie,
+    frontend_origin: FrontendOrigin,
+}
+
+impl AppState {
+    pub fn new(stores: DataStores, frontend_origin: FrontendOrigin) -> Self {
+        Self {
+            stores,
+            session_cookie: SessionCookie::new(&frontend_origin),
+            frontend_origin,
+        }
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    let v1 = Router::new()
+        .nest("/auth", auth::routes())
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(from_fn_with_state(
+            state.frontend_origin.clone(),
+            require_frontend_origin,
+        ));
+    let routes = Router::new()
+        .route("/health", get(health::health))
+        .nest("/api/v1", v1);
+    // CORS goes last: it must wrap the 405 fallback, which would otherwise answer the
+    // browser's preflight requests, and the errors, which the page must be able to read.
+    with_defaults(routes)
+        .layer(cors(&state.frontend_origin))
+        .with_state(state)
+}
+
+/// Lets the frontend's pages, and no others, call the API directly with cookies. Requests
+/// through the Next.js proxy are same-origin and do not need it.
+fn cors(frontend: &FrontendOrigin) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(frontend.header().clone())
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE])
 }
 
 /// What every route gets: JSON errors for unmatched requests, and request logging.
@@ -32,8 +90,6 @@ fn request_span(request: &Request) -> Span {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use axum::{
         body::{Body, to_bytes},
         http::{StatusCode, header},
@@ -42,35 +98,11 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
+    use crate::logging::capture::CapturedLog;
 
     /// Sends one request and returns the response with what it logged.
-    ///
-    /// Every test captures logs, not only the one that reads them: tracing decides
-    /// once per process whether a log statement is on, so a parallel test without a
-    /// subscriber could turn request logging off for the rest.
     async fn send(method: &str, uri: &str) -> (Response, String) {
-        let output = LogBuffer::default();
-        let writer = output.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(crate::logging::filter(None).0)
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
+        let log = CapturedLog::start(crate::logging::filter(None).0);
         let request = Request::builder()
             .method(method)
             .uri(uri)
@@ -80,8 +112,7 @@ mod tests {
             .oneshot(request)
             .await
             .unwrap();
-        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-        (response, log)
+        (response, log.text())
     }
 
     async fn body(response: Response) -> String {

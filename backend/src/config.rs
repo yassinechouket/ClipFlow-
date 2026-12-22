@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU16;
 
+use axum::http::HeaderValue;
 use thiserror::Error;
+use url::{Host, Url};
 
 /// Holds connection URLs that contain credentials: never log it whole.
 pub struct Config {
@@ -10,6 +12,46 @@ pub struct Config {
     pub api_port: u16,
     pub database_url: String,
     pub redis_url: String,
+    pub frontend_origin: FrontendOrigin,
+}
+
+/// The one web origin whose pages may use the API with a session cookie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendOrigin {
+    header: HeaderValue,
+    is_https: bool,
+}
+
+impl FrontendOrigin {
+    /// Accepts `https://host[:port]`, and plain `http` for this machine only, so a
+    /// deployed frontend cannot end up with session cookies that travel unencrypted.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let url = Url::parse(raw.trim()).map_err(|err| err.to_string())?;
+        let is_https = match (url.scheme(), url.host()) {
+            ("https", Some(_)) => true,
+            ("http", Some(Host::Domain("localhost"))) => false,
+            ("http", Some(Host::Ipv4(ip))) if ip.is_loopback() => false,
+            ("http", Some(Host::Ipv6(ip))) if ip.is_loopback() => false,
+            ("http", _) => return Err("http is only allowed for localhost, use https".to_owned()),
+            _ => return Err("expected an http or https URL".to_owned()),
+        };
+        let origin = url.origin().ascii_serialization();
+        // Only an origin is left once the trailing slash the parser adds is removed.
+        if url.as_str().strip_suffix('/') != Some(origin.as_str()) {
+            return Err("expected only scheme, host and port".to_owned());
+        }
+        let header = HeaderValue::from_str(&origin).map_err(|err| err.to_string())?;
+        Ok(Self { header, is_https })
+    }
+
+    /// The value browsers send in the `Origin` header.
+    pub fn header(&self) -> &HeaderValue {
+        &self.header
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.is_https
+    }
 }
 
 #[derive(Debug, Error)]
@@ -73,6 +115,12 @@ impl Config {
             api_port,
             database_url: require("DATABASE_URL")?,
             redis_url: require("REDIS_URL")?,
+            frontend_origin: FrontendOrigin::parse(&require("FRONTEND_ORIGIN")?).map_err(
+                |reason| ConfigError::Invalid {
+                    name: "FRONTEND_ORIGIN",
+                    reason,
+                },
+            )?,
         })
     }
 }
@@ -91,9 +139,10 @@ mod tests {
         Config::from_lookup(|name| vars.get(name).cloned())
     }
 
-    const REQUIRED: [(&str, &str); 2] = [
+    const REQUIRED: [(&str, &str); 3] = [
         ("DATABASE_URL", "postgres://user:pass@localhost/db"),
         ("REDIS_URL", "redis://localhost:6379"),
+        ("FRONTEND_ORIGIN", "http://localhost:3000"),
     ];
 
     #[test]
@@ -154,6 +203,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn normalizes_the_frontend_origin_to_what_browsers_send() {
+        for (raw, sent) in [
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("http://127.0.0.1:3000/", "http://127.0.0.1:3000"),
+            ("https://App.Example.com:443/", "https://app.example.com"),
+        ] {
+            let origin = FrontendOrigin::parse(raw).unwrap();
+            assert_eq!(origin.header(), sent);
+            assert_eq!(origin.is_https(), sent.starts_with("https"));
+        }
+    }
+
+    #[test]
+    fn refuses_a_frontend_origin_that_is_not_one_or_is_not_encrypted() {
+        for raw in [
+            "http://app.example.com",
+            "http://localhost.example.com",
+            "https://app.example.com/login",
+            "https://user:pass@app.example.com",
+            "https://app.example.com?x=1",
+            "ftp://app.example.com",
+            "app.example.com",
+            "*",
+        ] {
+            assert!(FrontendOrigin::parse(raw).is_err(), "{raw:?}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Architecture notes: Milestone 1
+# Architecture notes
 
 ClipFlow is a modular monolith: one Rust codebase that will later run as two processes
 (the HTTP API and a background publishing worker), one PostgreSQL database, one Redis.
@@ -11,8 +11,11 @@ Each module hides as much as it can behind a small interface.
 | --- | --- | --- |
 | `config` | `load_dotenv()`, `Config::from_env() -> Result<Config, ConfigError>` | variable names, defaults, parsing and validation |
 | `logging` | `init()` | log format, default filter, handling of an invalid `RUST_LOG` |
-| `database` | `DataStores::connect(&Config)`, `DataStores::health()` | pool settings, Redis reconnects, timeouts, probe queries |
-| `api` | `router(DataStores) -> Router` | routes, middleware, handlers, response shapes |
+| `database` | `DataStores`: `connect(&Config)`, `migrate()`, `health()`, and one method per query | pool settings, Redis reconnects, timeouts, SQL |
+| `domain` | `User`, `Email::parse` | what counts as a valid address, and its stored form |
+| `security` | `password::{weakness, hash, verify}`, `SessionToken`, `SessionCookie` | Argon2 parameters and threads, token format, cookie name and attributes |
+| `middleware` | `CurrentUser` extractor, `require_frontend_origin` | how a request is matched to a session |
+| `api` | `router(AppState) -> Router` | routes, handlers, request and response shapes |
 | `error` | `ServerError`, `ApiError` | how fatal errors are grouped, and how client errors become JSON responses |
 
 `main.rs` wires these together: startup order, serving, and graceful shutdown.
@@ -20,8 +23,8 @@ Each module hides as much as it can behind a small interface.
 ### Decisions
 
 - **One `DataStores` value for PostgreSQL and Redis.** Callers need "connected stores
-  I can ask for health", not two clients to manage. Repositories (Milestone 2+) will be
-  added to this module and read the pool from inside it.
+  I can ask for health", not two clients to manage. Queries are methods on it, in
+  `users.rs` and `sessions.rs`, so no other module sees the pool or writes SQL.
 - **No traits or mocks at the data-store seam yet.** There is one real implementation of
   each store and nothing varies; a trait would be a seam with a single adapter. Add one when
   a second implementation exists (for example an in-memory fake for tests).
@@ -39,20 +42,56 @@ Each module hides as much as it can behind a small interface.
   logged on the server, never returned to the client.
 - **`config` reads from a lookup function.** `from_env` passes `std::env::var`; tests pass
   a map. No test touches the process environment.
-- **No migrations run at startup.** `backend/migrations/` exists for `sqlx-cli`, but the
-  milestone creates no tables, including SQLx's own bookkeeping table.
+- **The API applies migrations when it starts.** They are embedded in the binary, so code and
+  schema cannot be out of step and nobody has to install `sqlx-cli`. SQLx takes a database
+  lock, so several instances can start together. `.gitattributes` keeps migration files in LF:
+  SQLx compares checksums, and Windows checkouts would otherwise differ from Linux ones.
+- **SQL is checked by tests, not at compile time.** The `query!` macros would need a live
+  database, or generated files kept up to date, for every build.
 - **Folders only where there are several files.** `config.rs`, `logging.rs` and `error.rs` are single
-  files; `api/` and `database/` are folders because they have submodules. The `domain/`
-  folder from the milestone brief is left out until the first domain type exists (an empty
-  module would only add noise).
+  files; the others are folders because they have submodules.
+
+## Authentication
+
+A login creates a random 256-bit token. The browser keeps it in a cookie, PostgreSQL keeps its
+SHA-256. A protected handler takes a `CurrentUser` argument: the extractor hashes the cookie's
+token, finds a session that has not expired, and answers 401 otherwise.
+
+- **Sessions in PostgreSQL, not JWTs.** Logging out takes effect at once, because every request
+  checks the row. The cost is one indexed query per request.
+- **SHA-256 for tokens, Argon2id for passwords.** A random token cannot be guessed, so a slow
+  hash would only slow down every request. Passwords can be, so theirs is slow: 19 MiB and 2
+  passes, the OWASP recommendation. It runs outside the async threads, at most one per core.
+- **Sessions last 7 days, and activity does not extend them.** The database clock decides.
+  A user's expired sessions are deleted at their next login, so no cleanup job is needed.
+- **Every login makes a new token** and ends the session the browser had. A token planted
+  before login (session fixation) is therefore useless afterwards.
+- **CSRF: `SameSite=Lax` plus an `Origin` check.** Every request under `/api/v1` that is not
+  `GET`, `HEAD`, `OPTIONS` or `TRACE` must carry the frontend's `Origin`. Browsers set that header and
+  pages cannot change it, so no CSRF token has to be handed out. A missing header is refused
+  too. The rule this relies on: `GET` handlers never change anything.
+- **`Lax` rather than `Strict`**, because OAuth providers will redirect people back here from
+  another site, and they must arrive logged in.
+- **The scheme of `FRONTEND_ORIGIN` decides whether cookies are `Secure`.** The API refuses
+  `http` for anything but localhost, so there is no separate switch to forget in production.
+  Over HTTPS the cookie also has the `__Host-` prefix, which stops other subdomains setting it.
+- **CORS allows exactly `FRONTEND_ORIGIN`, with credentials.** The frontend itself goes through
+  the Next.js proxy and does not need it; it is for pages that call the API directly.
+- **Login does not reveal who is registered, registration does.** Login gives one answer, after
+  the same work, for an unknown email and a wrong password. Registration has to refuse a
+  duplicate; hiding that needs a confirmation email, which ClipFlow cannot send yet.
 
 ## Frontend
 
-- **The browser calls `/api/*` on the Next.js server, which proxies to the API**
-  (`rewrites` in `next.config.ts`). There is no CORS configuration to maintain, and the
-  API address (`BACKEND_URL`) stays server-side. Future auth cookies will be same-origin.
+- **The browser calls `/api/health` and `/api/v1/*` on the Next.js server, which proxies to the
+  API** (`rewrites` in `next.config.ts`). The API address (`BACKEND_URL`) stays server-side and
+  the session cookie is same-origin.
 - **`checkBackendHealth()` never throws.** It returns `online`, `degraded` or
-  `unreachable` with a reason, so the UI only renders states.
+  `unreachable` with a reason, so the UI only renders states. `lib/auth.ts` works the same way.
+- **The dashboard asks `/me` in the browser and redirects on 401.** That is a convenience; the
+  protection is the API refusing the request.
+- **Pages reset themselves when hidden.** Next.js keeps recently visited pages mounted, so the
+  login form clears the password and the dashboard forgets the user when you leave them.
 
 ## Infrastructure
 

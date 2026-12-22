@@ -1,7 +1,8 @@
 # SQLx migrations
 
-Empty until the first schema lands (Milestone 2+). Create one with:
+The API embeds these files and applies the pending ones when it starts, before it serves
+requests. SQLx records each applied migration, with a checksum, in `_sqlx_migrations`.
 
-    sqlx migrate add <name>
-
-and apply with `sqlx migrate run` (needs `cargo install sqlx-cli`).
+To add one, create `YYYYMMDDHHMMSS_<name>.sql` here (or run `sqlx migrate add <name>` with
+`sqlx-cli`). Never edit a migration that has been applied anywhere: the checksum no longer
+matches and the API refuses to start. Add a new one instead.

@@ -8,18 +8,39 @@ publish = false
 [dependencies]
 # HTTP server and routing
 axum = "0.8"
+# Session cookie parsing and building
+axum-extra = { version = "0.12", default-features = false, features = ["cookie"] }
 # Async runtime
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
-# Per-request logging middleware
-tower-http = { version = "0.7", features = ["trace"] }
-# PostgreSQL access (queries and migrations come in later milestones)
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+# Request logging, CORS and response-header middleware
+tower-http = { version = "0.7", features = ["cors", "set-header", "trace"] }
+# PostgreSQL access and embedded migrations
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "macros",
+    "migrate",
+    "uuid",
+    "chrono",
+] }
+# Column types: UUID keys and timestamps
+uuid = { version = "1", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
 # Redis client with an auto-reconnecting async connection
 redis = { version = "1", default-features = false, features = ["tokio-comp", "connection-manager"] }
+# Password hashing (Argon2id)
+argon2 = "0.6"
+# Session tokens: OS randomness, cookie-safe encoding, and the hash that is stored
+getrandom = "0.4"
+base64 = "0.22"
+sha2 = "0.11"
+# Input parsing: email addresses and the frontend origin
+email_address = { version = "0.3", default-features = false }
+url = "2"
 # Structured logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# JSON responses
+# JSON requests and responses
 serde = { version = "1", features = ["derive"] }
 # Error types
 thiserror = "2"
@@ -27,5 +48,13 @@ thiserror = "2"
 dotenvy = "0.15"
 
 [dev-dependencies]
+# Reads JSON responses in tests
+serde_json = "1"
 # Sends requests to the router in tests, without opening a port
 tower = { version = "0.5", features = ["util"] }
+
+# Argon2 is slow by design and unusably slow unoptimized.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
