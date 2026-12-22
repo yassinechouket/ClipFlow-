@@ -2,14 +2,17 @@
 //! Redis (background jobs, from a later milestone).
 //!
 //! Callers get one value, [`DataStores`], that is connected and verified at
-//! startup and can report the health of every store.
+//! startup, can report the health of every store, and runs every query.
 
 mod postgres;
 mod redis_client;
+mod sessions;
+mod users;
 
 use std::time::Duration;
 
 use serde::Serialize;
+use sqlx::migrate::{MigrateError, Migrator};
 use thiserror::Error;
 
 use crate::config::Config;
@@ -19,6 +22,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a health probe may take before the store counts as down.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The files in `backend/migrations`, embedded at compile time.
+static MIGRATIONS: Migrator = sqlx::migrate!();
 
 /// Live connections to every data store. Cheap to clone: clones share the pools.
 #[derive(Clone)]
@@ -66,6 +72,24 @@ impl DataStores {
         let redis = redis_client::connect(&config.redis_url).await?;
         tracing::info!("connected to Redis");
         Ok(Self { postgres, redis })
+    }
+
+    /// Brings the database schema up to date. Safe to run from several processes at once:
+    /// SQLx takes a database lock.
+    pub async fn migrate(&self) -> Result<(), MigrateError> {
+        MIGRATIONS.run(&self.postgres).await?;
+        tracing::info!("database schema is up to date");
+        Ok(())
+    }
+
+    /// Stores for tests of code that uses only PostgreSQL: nothing listens at the Redis
+    /// address.
+    #[cfg(test)]
+    pub fn with_postgres_only(postgres: sqlx::PgPool) -> Self {
+        let client = redis::Client::open("redis://127.0.0.1:1").unwrap();
+        let config = redis::aio::ConnectionManagerConfig::new();
+        let redis = redis::aio::ConnectionManager::new_lazy_with_config(client, config).unwrap();
+        Self { postgres, redis }
     }
 
     /// Probes every store concurrently. Never fails: a store that errors or

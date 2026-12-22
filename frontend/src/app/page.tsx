@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 import { BackendStatusPanel } from "./backend-status";
 
 export default function Home() {
@@ -9,6 +11,11 @@ export default function Home() {
           One upload. Multiple platforms. One dashboard.
         </p>
       </header>
+      <nav className="flex gap-6 text-sm font-medium underline underline-offset-4">
+        <Link href="/login">Log in</Link>
+        <Link href="/register">Create an account</Link>
+        <Link href="/dashboard">Dashboard</Link>
+      </nav>
       <BackendStatusPanel />
     </main>
   );

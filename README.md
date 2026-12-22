@@ -3,10 +3,10 @@
 Upload a short video once and publish it to several social platforms (first: YouTube
 channels and Facebook Pages Reels).
 
-This repository is at **Milestone 1: project foundation**. It contains the development
-environment and a skeleton: a Rust API with a health endpoint, a Next.js page that shows
-whether the API is reachable, and PostgreSQL and Redis in Docker Compose. There is no
-authentication or business logic yet.
+This repository is at **Milestone 2: authentication and database foundation**. On top of the
+development environment (a Rust API, a Next.js frontend, and PostgreSQL and Redis in Docker
+Compose), people can register, log in, see a protected dashboard and log out. There are no
+social accounts, uploads or publishing yet.
 
 ## Prerequisites
 
@@ -22,21 +22,24 @@ authentication or business logic yet.
 .
 ├── backend/                 Rust API (Axum, Tokio, SQLx, redis)
 │   ├── Cargo.toml
-│   ├── migrations/          SQLx migrations (empty until the first schema)
+│   ├── migrations/          SQLx migrations, applied when the API starts
 │   └── src/
 │       ├── main.rs          startup order, serving and graceful shutdown
 │       ├── config.rs        loads .env and reads environment variables into Config
 │       ├── logging.rs       log format and RUST_LOG filter
 │       ├── error.rs         ServerError (fatal) and ApiError (JSON error responses)
-│       ├── api/             router and HTTP handlers (GET /health)
-│       └── database/        DataStores: PostgreSQL pool + Redis connection, health probes
+│       ├── api/             router and HTTP handlers (health, auth)
+│       ├── middleware/      CurrentUser extractor and the request origin check
+│       ├── domain/          User and Email
+│       ├── security/        password hashing, session tokens and their cookie
+│       └── database/        DataStores: connections, health probes and every SQL query
 ├── frontend/                Next.js (App Router), TypeScript, Tailwind CSS
 │   ├── next.config.ts       proxies /api/* to the Rust API
 │   └── src/
-│       ├── app/             homepage and the backend status panel
-│       └── lib/             typed client for the API health endpoint
+│       ├── app/             homepage, login, register and dashboard pages
+│       └── lib/             typed clients for the API
 ├── docs/
-│   └── architecture.md      design decisions for this milestone
+│   └── architecture.md      design decisions
 ├── docker-compose.yml       PostgreSQL and Redis for development
 ├── .env.example             Compose and API variables, with placeholder values
 └── README.md
@@ -82,7 +85,8 @@ cargo run
 ```
 
 The API reads `.env` from the repository root (it searches parent folders), connects to
-PostgreSQL and Redis, and refuses to start if either is unreachable. When it is ready it
+PostgreSQL and Redis, applies pending database migrations, and refuses to start if any of
+that fails. When it is ready it
 logs `ClipFlow API listening address=127.0.0.1:8080`. It then logs one line per request, with
 the path but not the query string. Stop it with Ctrl+C.
 
@@ -128,7 +132,11 @@ What the failure cases look like:
 
 The API recovers by itself when a store comes back.
 
-Backend checks:
+Backend checks. The auth tests need PostgreSQL to be running: each creates its own temporary
+database on the server in `DATABASE_URL`. The `clipflow` database only gets a `_sqlx_test`
+schema, where SQLx keeps track of them; its tables are not touched.
+A failed test leaves its `_sqlx_test_*` database behind so you can inspect it; the next run
+cleans it up.
 
 ```powershell
 cd backend
@@ -143,6 +151,29 @@ Frontend checks:
 cd frontend
 npm run lint
 npm run build
+```
+
+## Authentication API
+
+| Endpoint | Success | Errors |
+| --- | --- | --- |
+| `POST /api/v1/auth/register` | `201` and the user | `409 email_taken`, `422 validation_failed` with `fields` |
+| `POST /api/v1/auth/login` | `200`, the user, and the session cookie | `401 invalid_credentials` |
+| `GET /api/v1/auth/me` | `200` and the user | `401 unauthenticated` |
+| `POST /api/v1/auth/logout` | `204`, clears the cookie | |
+
+Register and login take `{"email": "...", "password": "..."}`. A user is
+`{"id", "email", "created_at"}`. Passwords need 12 to 128 characters, at least 5 of them
+different. `POST` requests must carry the frontend's `Origin` header, which browsers add by
+themselves; otherwise the answer is `403 forbidden_origin`. To try it from PowerShell:
+
+```powershell
+$auth = "http://localhost:3000/api/v1/auth"
+$options = @{ Headers = @{ Origin = "http://localhost:3000" }; ContentType = "application/json"; SessionVariable = "browser" }
+$body = '{"email":"user@example.com","password":"strong-password"}'
+Invoke-RestMethod "$auth/register" -Method Post -Body $body @options
+Invoke-RestMethod "$auth/login" -Method Post -Body $body @options
+Invoke-RestMethod "$auth/me" -WebSession $browser
 ```
 
 ## Environment variables
@@ -161,6 +192,7 @@ Compose and the API read these from the root `.env` (template: `.env.example`).
 | `API_PORT` | API | no | `8080` | port the API listens on |
 | `DATABASE_URL` | API | yes | | `postgres://USER:PASSWORD@127.0.0.1:5432/DB` |
 | `REDIS_URL` | API | yes | | `redis://:PASSWORD@127.0.0.1:6379` |
+| `FRONTEND_ORIGIN` | API | yes | | address of the frontend, such as `http://localhost:3000`. Only its pages may log in or change anything. `https` makes session cookies `Secure`; `http` is accepted for localhost only |
 | `RUST_LOG` | API | no | `clipflow_api=info,tower_http=info,warn` | log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)); an invalid value is reported and the default is used |
 
 The frontend has one optional variable, set in `frontend/.env.local` (template:
@@ -178,6 +210,12 @@ can be configured from the environment alone, without a `.env` file.
 
 ## Troubleshooting
 
+- **`environment variable FRONTEND_ORIGIN is required but not set`**: your `.env` is from
+  Milestone 1. Copy the `FRONTEND_ORIGIN` line from `.env.example`.
+- **`this request did not come from the ClipFlow frontend`**: open the frontend at the exact
+  address in `FRONTEND_ORIGIN`. `localhost` and `127.0.0.1` count as different.
+- **`could not migrate the database: migration ... was previously applied but has been
+  modified`**: an applied migration file was edited. Undo the edit and add a new migration.
 - **`environment variable DATABASE_URL is required but not set`**: there is no `.env` in
   the repository root (or in `backend/`), or the variable is missing from it.
 - **`could not read .env file: a line is not valid NAME=value syntax`**: put quotes around

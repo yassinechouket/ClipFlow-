@@ -1,0 +1,3 @@
+# SQLx stores a checksum of every applied migration. Without this, Windows checkouts
+# (CRLF) and Linux ones (LF) would disagree about the same migration.
+backend/migrations/*.sql text eol=lf

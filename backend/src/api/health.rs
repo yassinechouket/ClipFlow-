@@ -1,7 +1,8 @@
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
 
-use crate::database::{DataStores, StoresHealth};
+use super::AppState;
+use crate::database::StoresHealth;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -14,8 +15,8 @@ pub struct HealthResponse {
 
 /// `GET /health`: 200 when the API and all its stores are up, 503 when the
 /// API is running but a store is down. The body has the same shape either way.
-pub async fn health(State(stores): State<DataStores>) -> (StatusCode, Json<HealthResponse>) {
-    let dependencies = stores.health().await;
+pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let dependencies = state.stores.health().await;
     let (status_code, status) = if dependencies.all_up() {
         (StatusCode::OK, "ok")
     } else {

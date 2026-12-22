@@ -25,6 +25,58 @@ pub(crate) fn filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
     }
 }
 
+/// Captures what the current thread logs.
+///
+/// Every test that sends requests uses it, not only those that read the log: tracing
+/// decides once per process whether a log statement is on, so a parallel test without a
+/// subscriber could turn request logging off for the rest.
+#[cfg(test)]
+pub(crate) mod capture {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::subscriber::DefaultGuard;
+    use tracing_subscriber::EnvFilter;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Captures until dropped.
+    pub(crate) struct CapturedLog {
+        output: LogBuffer,
+        _guard: DefaultGuard,
+    }
+
+    impl CapturedLog {
+        pub(crate) fn start(filter: EnvFilter) -> Self {
+            let output = LogBuffer::default();
+            let writer = output.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            Self {
+                output,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.output.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

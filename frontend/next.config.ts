@@ -22,7 +22,10 @@ const nextConfig: NextConfig = {
     },
   },
   async rewrites() {
-    return [{ source: "/api/:path*", destination: `${backendUrl}/:path*` }];
+    return [
+      { source: "/api/health", destination: `${backendUrl}/health` },
+      { source: "/api/v1/:path*", destination: `${backendUrl}/api/v1/:path*` },
+    ];
   },
 };
 
