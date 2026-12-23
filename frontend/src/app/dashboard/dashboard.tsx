@@ -5,6 +5,8 @@ import { useLayoutEffect, useState } from "react";
 
 import { currentSession, logout, type User } from "@/lib/auth";
 
+import { VideoLibrary } from "./video-library";
+
 type State =
   | { phase: "checking" }
   | { phase: "ready"; user: User; loggingOut: boolean; error?: string }
@@ -84,6 +86,7 @@ export function Dashboard() {
       <button type="button" className={BUTTON} onClick={handleLogout} disabled={loggingOut}>
         {loggingOut ? "Logging out…" : "Log out"}
       </button>
+      <VideoLibrary />
     </>
   );
 }
