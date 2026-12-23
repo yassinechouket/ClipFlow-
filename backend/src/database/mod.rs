@@ -1,5 +1,5 @@
 //! Connections to ClipFlow's data stores: PostgreSQL (application data) and
-//! Redis (background jobs, from a later milestone).
+//! Redis (publishing jobs, from a later milestone).
 //!
 //! Callers get one value, [`DataStores`], that is connected and verified at
 //! startup, can report the health of every store, and runs every query.
@@ -8,6 +8,7 @@ mod postgres;
 mod redis_client;
 mod sessions;
 mod users;
+pub mod videos;
 
 use std::time::Duration;
 

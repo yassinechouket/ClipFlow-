@@ -3,10 +3,9 @@
 Upload a short video once and publish it to several social platforms (first: YouTube
 channels and Facebook Pages Reels).
 
-This repository is at **Milestone 2: authentication and database foundation**. On top of the
-development environment (a Rust API, a Next.js frontend, and PostgreSQL and Redis in Docker
-Compose), people can register, log in, see a protected dashboard and log out. There are no
-social accounts, uploads or publishing yet.
+This repository is at **Milestone 3: video upload and processing**. People can register, log
+in, upload videos straight to a private Supabase Storage bucket, watch them being processed, and
+delete them. There are no social accounts or publishing yet.
 
 ## Prerequisites
 
@@ -15,6 +14,8 @@ social accounts, uploads or publishing yet.
 | [Rust](https://rustup.rs) (stable, via rustup) | 1.94 or newer | the API |
 | [Node.js](https://nodejs.org) | 20.19+, 22.13+ or 24+ (tested on 22) | the frontend |
 | [Docker](https://docs.docker.com/get-docker/) with Compose v2 | Docker Desktop on Windows/macOS | PostgreSQL and Redis |
+| [FFmpeg](https://ffmpeg.org/download.html), which includes FFprobe | a recent version (tested on 9.0) | checking videos and making thumbnails |
+| A [Supabase](https://supabase.com) project | the Free plan is enough | storing the files |
 
 ## Project structure
 
@@ -28,10 +29,12 @@ social accounts, uploads or publishing yet.
 │       ├── config.rs        loads .env and reads environment variables into Config
 │       ├── logging.rs       log format and RUST_LOG filter
 │       ├── error.rs         ServerError (fatal) and ApiError (JSON error responses)
-│       ├── api/             router and HTTP handlers (health, auth)
+│       ├── api/             router and HTTP handlers (health, auth, videos)
 │       ├── middleware/      CurrentUser extractor and the request origin check
-│       ├── domain/          User and Email
+│       ├── domain/          User, Email, Video, its status and the accepted formats
 │       ├── security/        password hashing, session tokens and their cookie
+│       ├── storage/         Storage: everything that knows about Supabase
+│       ├── videos/          the background processor, FFmpeg and FFprobe, deletion
 │       └── database/        DataStores: connections, health probes and every SQL query
 ├── frontend/                Next.js (App Router), TypeScript, Tailwind CSS
 │   ├── next.config.ts       proxies /api/* to the Rust API
@@ -55,7 +58,7 @@ Copy-Item .env.example .env
 
 On macOS/Linux: `cp .env.example .env`.
 
-Edit `.env` and replace both placeholder passwords. `DATABASE_URL` and `REDIS_URL` must
+Edit `.env` and replace both placeholder passwords. The Supabase values come in step 3. `DATABASE_URL` and `REDIS_URL` must
 use the same passwords as `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. Passwords made of
 letters and digits are simplest: other characters must be percent-encoded in the URLs.
 
@@ -77,7 +80,39 @@ Both listen on `127.0.0.1` only. Data persists in the Docker volumes
 `clipflow_postgres-data` and `clipflow_redis-data` across restarts. `docker compose down`
 keeps the data; `docker compose down -v` deletes it.
 
-### 3. Run the API
+### 3. Set up Supabase Storage
+
+1. Create a project at https://supabase.com/dashboard. Its database is not used.
+2. Under **Storage**, create a bucket named `videos`. Leave **Public bucket** off: the API
+   refuses to start with a public one. No policies are needed, because only the API has access.
+   As a second barrier you can restrict the bucket to `video/mp4`, `video/quicktime`,
+   `video/webm` and `image/jpeg` (the thumbnails).
+3. Under **Settings > API Keys**, create or copy a **secret key** (`sb_secret_...`). The legacy
+   `service_role` key works too, but Supabase is
+   [retiring it in early 2027](https://supabase.com/docs/guides/getting-started/migrating-to-new-api-keys).
+4. Put the project URL and the key into `.env` as `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY`.
+
+The key opens every file and table of the project. It belongs in the API's environment only:
+never in the frontend, in a `NEXT_PUBLIC_` variable or in Git.
+
+To check the whole connection, run this in `backend/`. It uploads, reads and deletes two tiny
+files:
+
+```powershell
+cargo test real_supabase -- --ignored
+```
+
+### 4. Install FFmpeg
+
+- Windows: `winget install Gyan.FFmpeg.Essentials`, then open a new terminal
+- macOS: `brew install ffmpeg`
+- Debian/Ubuntu: `sudo apt install ffmpeg`
+
+`ffmpeg -version` and `ffprobe -version` must both work. If they are not on the `PATH`, set
+`FFMPEG_PATH` and `FFPROBE_PATH` in `.env`.
+
+### 5. Run the API
 
 ```powershell
 cd backend
@@ -85,12 +120,13 @@ cargo run
 ```
 
 The API reads `.env` from the repository root (it searches parent folders), connects to
-PostgreSQL and Redis, applies pending database migrations, and refuses to start if any of
-that fails. When it is ready it
+PostgreSQL and Redis, applies pending database migrations, checks the storage bucket and
+FFmpeg, and refuses to start if any of that fails. (If Supabase is only unreachable, it warns
+and starts.) Videos are processed in the same process. When it is ready it
 logs `ClipFlow API listening address=127.0.0.1:8080`. It then logs one line per request, with
 the path but not the query string. Stop it with Ctrl+C.
 
-### 4. Run the frontend
+### 6. Run the frontend
 
 In a second terminal:
 
@@ -132,8 +168,29 @@ What the failure cases look like:
 
 The API recovers by itself when a store comes back.
 
-Backend checks. The auth tests need PostgreSQL to be running: each creates its own temporary
-database on the server in `DATABASE_URL`. The `clipflow` database only gets a `_sqlx_test`
+### Upload a test video
+
+If you have no short video at hand, make one:
+
+```powershell
+ffmpeg -f lavfi -i testsrc2=s=1280x720:d=5 -f lavfi -i sine=d=5 -pix_fmt yuv420p test.mp4
+```
+
+1. Log in and open http://localhost:3000/dashboard, choose the file and click **Upload**.
+2. The video goes through **Waiting for processing** and **Processing** to **Ready**, and shows
+   its thumbnail, duration and resolution.
+3. In the Supabase dashboard, the bucket has a folder per user with a folder per video, which
+   holds `original.mp4` and `thumbnail.jpg`. The API log has a `video inspected` and a
+   `video processed` line.
+4. Rename a text file to `fake.mp4` and upload it: it ends as **Processing failed**, with the
+   reason.
+5. **Delete** removes both files from the bucket.
+
+### Automated checks
+
+Backend checks. The tests need PostgreSQL to be running and FFmpeg to be installed, but not
+Supabase: they use a local stand-in for it. Each test that needs a database creates its own
+temporary one on the server in `DATABASE_URL`. The `clipflow` database only gets a `_sqlx_test`
 schema, where SQLx keeps track of them; its tables are not touched.
 A failed test leaves its `_sqlx_test_*` database behind so you can inspect it; the next run
 cleans it up.
@@ -176,6 +233,50 @@ Invoke-RestMethod "$auth/login" -Method Post -Body $body @options
 Invoke-RestMethod "$auth/me" -WebSession $browser
 ```
 
+## Video API
+
+All of it needs a session, and only ever reaches the user's own videos. Another user's video
+gets the same `404 video_not_found` as one that does not exist.
+
+| Endpoint | Success | Errors |
+| --- | --- | --- |
+| `POST /api/v1/videos/upload-intents` | `201`, permission to upload one file | `422 validation_failed` with `fields`, `503 storage_unavailable` |
+| `POST /api/v1/videos/{id}/complete` | `200` and the video. Safe to repeat | `409 upload_missing`, `409 upload_size_mismatch`, `503 storage_unavailable` |
+| `GET /api/v1/videos?limit=20&offset=0` | `200`, `{"videos", "total", "limit", "offset"}`, newest first, at most 100 | `400 invalid_query` |
+| `GET /api/v1/videos/{id}` | `200` and the video | |
+| `DELETE /api/v1/videos/{id}` | `204` when it is gone, `202` and the video when storage failed and the API keeps trying | |
+
+An upload takes three requests:
+
+1. Announce the file: `{"filename": "clip.mp4", "mime_type": "video/mp4", "file_size": 25000000}`.
+   The answer is
+   `{"video_id", "upload_method": "PUT", "upload_url", "upload_headers": {"content-type": "video/mp4"}, "expires_at"}`.
+2. Send the file to `upload_url` with that method and those headers. This goes straight to
+   Supabase and needs no other credentials.
+3. Call `complete`. The API asks Supabase whether the file is there and has the announced size,
+   and queues it for processing.
+
+A video is `{"id", "original_filename", "mime_type", "file_size", "duration_seconds", "width",
+"height", "status", "failure_reason", "deleting", "thumbnail_url", "created_at", "updated_at"}`.
+Its status goes `PENDING_UPLOAD`, `UPLOADED`, `PROCESSING`, then `READY` or `FAILED`.
+`thumbnail_url` works for an hour.
+
+Accepted are MP4 (H.264, HEVC, AV1, VP9, MPEG-4), MOV (H.264, HEVC, ProRes, MPEG-4) and WebM
+(VP8, VP9, AV1), up to 8192 pixels per side.
+
+### Upload limits
+
+- **Per file: `VIDEO_MAX_UPLOAD_BYTES`, 50 MB by default.** That is the most a Free Supabase
+  project accepts. On a paid plan, raise the
+  [global file size limit](https://supabase.com/docs/guides/storage/uploads/file-limits) in the
+  Storage settings and then this value, up to 5 GB: the most one upload request can carry.
+- **An interrupted upload starts over.** The file is sent in one request, which Supabase
+  recommends for up to 6 MB and which gets less reliable as files grow. See
+  [the architecture notes](docs/architecture.md#videos) for the resumable alternative.
+- **An upload link works for 2 hours.** Supabase fixes that; it cannot be shortened per link.
+- **Storage is limited too**: check the current allowance of your plan on
+  https://supabase.com/pricing.
+
 ## Environment variables
 
 Compose and the API read these from the root `.env` (template: `.env.example`).
@@ -193,6 +294,13 @@ Compose and the API read these from the root `.env` (template: `.env.example`).
 | `DATABASE_URL` | API | yes | | `postgres://USER:PASSWORD@127.0.0.1:5432/DB` |
 | `REDIS_URL` | API | yes | | `redis://:PASSWORD@127.0.0.1:6379` |
 | `FRONTEND_ORIGIN` | API | yes | | address of the frontend, such as `http://localhost:3000`. Only its pages may log in or change anything. `https` makes session cookies `Secure`; `http` is accepted for localhost only |
+| `SUPABASE_URL` | API | yes | | `https://PROJECT.supabase.co`, without a path |
+| `SUPABASE_SERVICE_ROLE_KEY` | API | yes | | secret key (`sb_secret_...`) or legacy `service_role` key. Backend only |
+| `SUPABASE_STORAGE_BUCKET` | API | no | `videos` | an existing, private bucket |
+| `VIDEO_MAX_UPLOAD_BYTES` | API | no | `52428800` | largest file, at most 5000000000 |
+| `VIDEO_MAX_DURATION_SECONDS` | API | no | `600` | longest video |
+| `VIDEO_PROCESSING_TIMEOUT_SECONDS` | API | no | `300` | limit for processing one video, download included |
+| `FFMPEG_PATH`, `FFPROBE_PATH` | API | no | `ffmpeg`, `ffprobe` | where the programs are, if not on the `PATH` |
 | `RUST_LOG` | API | no | `clipflow_api=info,tower_http=info,warn` | log filter ([syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)); an invalid value is reported and the default is used |
 
 The frontend has one optional variable, set in `frontend/.env.local` (template:
@@ -202,16 +310,26 @@ The frontend has one optional variable, set in `frontend/.env.local` (template:
 | --- | --- | --- |
 | `BACKEND_URL` | `http://127.0.0.1:8080` | where the Next.js server proxies `/api/*`. Server-side only: it is not sent to the browser. Read when `npm run dev` starts, or baked in at `npm run build`. |
 
-Database and Redis credentials are only ever read by Docker Compose and the API. The
-frontend never sees them.
+Database and Redis credentials are only ever read by Docker Compose and the API, and the
+Supabase key only by the API. The frontend never sees them.
 
 Variables already set in the shell take precedence over `.env`, so in production the API
 can be configured from the environment alone, without a `.env` file.
 
 ## Troubleshooting
 
-- **`environment variable FRONTEND_ORIGIN is required but not set`**: your `.env` is from
-  Milestone 1. Copy the `FRONTEND_ORIGIN` line from `.env.example`.
+- **`environment variable FRONTEND_ORIGIN` or `SUPABASE_URL is required but not set`**: your
+  `.env` is from an earlier milestone. Copy the missing lines from `.env.example`.
+- **`SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY or SUPABASE_STORAGE_BUCKET is not usable`**: the
+  message ends with the cause: a wrong key, a missing bucket, or a public one.
+- **`FFmpeg and FFprobe are required`**: install FFmpeg, or set `FFMPEG_PATH` and
+  `FFPROBE_PATH`. After installing, open a new terminal so that it sees the new `PATH`.
+- **`migration ... was previously applied but is missing`**: another branch with newer
+  migrations used the same database. Give each branch its own: run
+  `docker compose exec postgres createdb -U clipflow clipflow_mybranch` and change the name at
+  the end of `DATABASE_URL`.
+- **"the file is larger than the video storage allows"**: the limit of the Supabase project or
+  bucket is lower than `VIDEO_MAX_UPLOAD_BYTES`.
 - **`this request did not come from the ClipFlow frontend`**: open the frontend at the exact
   address in `FRONTEND_ORIGIN`. `localhost` and `127.0.0.1` count as different.
 - **`could not migrate the database: migration ... was previously applied but has been

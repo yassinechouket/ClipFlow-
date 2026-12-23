@@ -1,6 +1,6 @@
 //! Runtime configuration, read once at startup from environment variables.
 
-use std::num::NonZeroU16;
+use std::{num::NonZeroU16, ops::RangeInclusive, path::PathBuf, time::Duration};
 
 use axum::http::HeaderValue;
 use thiserror::Error;
@@ -13,6 +13,29 @@ pub struct Config {
     pub database_url: String,
     pub redis_url: String,
     pub frontend_origin: FrontendOrigin,
+    pub storage: StorageConfig,
+    pub videos: VideoConfig,
+}
+
+/// Where videos are stored, and the key that can read and write all of them. Has no `Debug`,
+/// so the key cannot be logged by accident.
+#[derive(Clone)]
+pub struct StorageConfig {
+    /// Scheme, host and port, without a trailing slash.
+    pub supabase_url: String,
+    pub service_role_key: String,
+    pub bucket: String,
+}
+
+/// What videos are accepted, and how they are processed.
+#[derive(Debug, Clone)]
+pub struct VideoConfig {
+    pub max_upload_bytes: i64,
+    pub max_duration: Duration,
+    /// For everything done to one video, downloading it included.
+    pub processing_timeout: Duration,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
 }
 
 /// The one web origin whose pages may use the API with a session cookie.
@@ -26,20 +49,7 @@ impl FrontendOrigin {
     /// Accepts `https://host[:port]`, and plain `http` for this machine only, so a
     /// deployed frontend cannot end up with session cookies that travel unencrypted.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let url = Url::parse(raw.trim()).map_err(|err| err.to_string())?;
-        let is_https = match (url.scheme(), url.host()) {
-            ("https", Some(_)) => true,
-            ("http", Some(Host::Domain("localhost"))) => false,
-            ("http", Some(Host::Ipv4(ip))) if ip.is_loopback() => false,
-            ("http", Some(Host::Ipv6(ip))) if ip.is_loopback() => false,
-            ("http", _) => return Err("http is only allowed for localhost, use https".to_owned()),
-            _ => return Err("expected an http or https URL".to_owned()),
-        };
-        let origin = url.origin().ascii_serialization();
-        // Only an origin is left once the trailing slash the parser adds is removed.
-        if url.as_str().strip_suffix('/') != Some(origin.as_str()) {
-            return Err("expected only scheme, host and port".to_owned());
-        }
+        let (origin, is_https) = parse_origin(raw)?;
         let header = HeaderValue::from_str(&origin).map_err(|err| err.to_string())?;
         Ok(Self { header, is_https })
     }
@@ -54,6 +64,25 @@ impl FrontendOrigin {
     }
 }
 
+/// The normalized `scheme://host[:port]`, and whether it is encrypted.
+fn parse_origin(raw: &str) -> Result<(String, bool), String> {
+    let url = Url::parse(raw.trim()).map_err(|err| err.to_string())?;
+    let is_https = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(Host::Domain("localhost"))) => false,
+        ("http", Some(Host::Ipv4(ip))) if ip.is_loopback() => false,
+        ("http", Some(Host::Ipv6(ip))) if ip.is_loopback() => false,
+        ("http", _) => return Err("http is only allowed for localhost, use https".to_owned()),
+        _ => return Err("expected an http or https URL".to_owned()),
+    };
+    let origin = url.origin().ascii_serialization();
+    // Only an origin is left once the trailing slash the parser adds is removed.
+    if url.as_str().strip_suffix('/') != Some(origin.as_str()) {
+        return Err("expected only scheme, host and port".to_owned());
+    }
+    Ok((origin, is_https))
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("environment variable {0} is required but not set")]
@@ -66,6 +95,14 @@ pub enum ConfigError {
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_BUCKET: &str = "videos";
+/// 50 MB as Supabase counts it: the most its Free plan accepts per file.
+const DEFAULT_MAX_UPLOAD_BYTES: i64 = 50 * 1024 * 1024;
+/// The most Supabase accepts in a single upload request, on any plan.
+const SINGLE_UPLOAD_LIMIT_BYTES: i64 = 5_000_000_000;
+const DEFAULT_MAX_DURATION_SECONDS: i64 = 10 * 60;
+const DEFAULT_PROCESSING_TIMEOUT_SECONDS: i64 = 5 * 60;
+const ONE_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 /// Loads a `.env` file from the working directory or a parent folder into the
 /// environment. The file is optional: outside local development, variables come
@@ -110,6 +147,28 @@ impl Config {
                 .get(),
         };
 
+        let integer = |name: &'static str, default: i64, allowed: RangeInclusive<i64>| {
+            let Some(raw) = get(name) else {
+                return Ok(default);
+            };
+            raw.trim()
+                .parse()
+                .ok()
+                .filter(|value| allowed.contains(value))
+                .ok_or_else(|| ConfigError::Invalid {
+                    name,
+                    reason: format!(
+                        "expected a whole number from {} to {}, got {raw:?}",
+                        allowed.start(),
+                        allowed.end()
+                    ),
+                })
+        };
+        let seconds = |name, default| {
+            integer(name, default, 1..=ONE_DAY_SECONDS)
+                .map(|seconds| Duration::from_secs(seconds.unsigned_abs()))
+        };
+
         Ok(Self {
             api_host: get("API_HOST").unwrap_or_else(|| DEFAULT_HOST.to_owned()),
             api_port,
@@ -121,7 +180,76 @@ impl Config {
                     reason,
                 },
             )?,
+            storage: StorageConfig {
+                supabase_url: parse_origin(&require("SUPABASE_URL")?)
+                    .map_err(|reason| ConfigError::Invalid {
+                        name: "SUPABASE_URL",
+                        reason,
+                    })?
+                    .0,
+                service_role_key: service_role_key(&require("SUPABASE_SERVICE_ROLE_KEY")?)?,
+                bucket: bucket(get("SUPABASE_STORAGE_BUCKET"))?,
+            },
+            videos: VideoConfig {
+                max_upload_bytes: integer(
+                    "VIDEO_MAX_UPLOAD_BYTES",
+                    DEFAULT_MAX_UPLOAD_BYTES,
+                    1..=SINGLE_UPLOAD_LIMIT_BYTES,
+                )?,
+                max_duration: seconds("VIDEO_MAX_DURATION_SECONDS", DEFAULT_MAX_DURATION_SECONDS)?,
+                processing_timeout: seconds(
+                    "VIDEO_PROCESSING_TIMEOUT_SECONDS",
+                    DEFAULT_PROCESSING_TIMEOUT_SECONDS,
+                )?,
+                ffmpeg: get("FFMPEG_PATH").map_or_else(|| "ffmpeg".into(), PathBuf::from),
+                ffprobe: get("FFPROBE_PATH").map_or_else(|| "ffprobe".into(), PathBuf::from),
+            },
         })
+    }
+}
+
+/// Never quotes the value: it is a secret even when it is the wrong one.
+fn service_role_key(raw: &str) -> Result<String, ConfigError> {
+    let key = raw.trim();
+    let problem = if key.starts_with("sb_publishable_") {
+        "this is the publishable key, use the secret key"
+    } else if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        "a key has no spaces or special characters"
+    } else {
+        return Ok(key.to_owned());
+    };
+    Err(ConfigError::Invalid {
+        name: "SUPABASE_SERVICE_ROLE_KEY",
+        reason: problem.to_owned(),
+    })
+}
+
+/// The name becomes part of URLs, so only characters that need no encoding are allowed.
+fn bucket(raw: Option<String>) -> Result<String, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_BUCKET.to_owned());
+    };
+    let name = raw.trim();
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    if name.bytes().all(plain) {
+        Ok(name.to_owned())
+    } else {
+        Err(ConfigError::Invalid {
+            name: "SUPABASE_STORAGE_BUCKET",
+            reason: format!("expected letters, digits, - and _, got {name:?}"),
+        })
+    }
+}
+
+#[cfg(test)]
+impl StorageConfig {
+    /// For tests of code that never reaches storage: nothing listens at this address.
+    pub fn unreachable() -> Self {
+        Self {
+            supabase_url: "http://127.0.0.1:1".to_owned(),
+            service_role_key: "sb_secret_test".to_owned(),
+            bucket: DEFAULT_BUCKET.to_owned(),
+        }
     }
 }
 
@@ -139,11 +267,47 @@ mod tests {
         Config::from_lookup(|name| vars.get(name).cloned())
     }
 
-    const REQUIRED: [(&str, &str); 3] = [
+    const REQUIRED: [(&str, &str); 5] = [
         ("DATABASE_URL", "postgres://user:pass@localhost/db"),
         ("REDIS_URL", "redis://localhost:6379"),
         ("FRONTEND_ORIGIN", "http://localhost:3000"),
+        ("SUPABASE_URL", "https://project.supabase.co/"),
+        ("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_canary"),
     ];
+
+    #[test]
+    fn storage_and_video_settings_have_working_defaults() {
+        let config = config_from(&REQUIRED).unwrap();
+        assert_eq!(config.storage.supabase_url, "https://project.supabase.co");
+        assert_eq!(config.storage.bucket, "videos");
+        assert_eq!(config.videos.max_upload_bytes, 52_428_800);
+        assert_eq!(config.videos.max_duration, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn refuses_unusable_storage_and_video_settings_without_quoting_the_key() {
+        for (name, value) in [
+            ("SUPABASE_URL", "http://project.supabase.co"),
+            ("SUPABASE_URL", "https://project.supabase.co/storage/v1"),
+            ("SUPABASE_SERVICE_ROLE_KEY", "sb_publishable_canary"),
+            ("SUPABASE_SERVICE_ROLE_KEY", "canary key"),
+            ("SUPABASE_STORAGE_BUCKET", "videos/../other"),
+            ("VIDEO_MAX_UPLOAD_BYTES", "50MB"),
+            ("VIDEO_MAX_UPLOAD_BYTES", "0"),
+            ("VIDEO_MAX_UPLOAD_BYTES", "5000000001"),
+            ("VIDEO_MAX_DURATION_SECONDS", "-1"),
+            ("VIDEO_PROCESSING_TIMEOUT_SECONDS", "0"),
+        ] {
+            let mut vars = REQUIRED.to_vec();
+            vars.push((name, value));
+            let err = config_from(&vars).err().expect(value);
+            assert!(
+                matches!(err, ConfigError::Invalid { name: reported, .. } if reported == name),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("canary"), "{err}");
+        }
+    }
 
     #[test]
     fn uses_defaults_for_host_and_port() {

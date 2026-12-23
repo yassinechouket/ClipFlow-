@@ -16,9 +16,11 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     api::{self, AppState},
-    config::FrontendOrigin,
+    config::{FrontendOrigin, StorageConfig},
     database::DataStores,
     logging::capture::CapturedLog,
+    storage::Storage,
+    videos::processor::ProcessingSignal,
 };
 
 const FRONTEND: &str = "http://localhost:3000";
@@ -66,6 +68,9 @@ impl Api {
     fn with_frontend(pool: &PgPool, origin: &str) -> Self {
         let state = AppState::new(
             DataStores::with_postgres_only(pool.clone()),
+            Storage::new(&StorageConfig::unreachable()).unwrap(),
+            ProcessingSignal::default(),
+            1,
             FrontendOrigin::parse(origin).unwrap(),
         );
         Self {

@@ -2,16 +2,18 @@
 
 mod auth;
 mod health;
+mod videos;
 
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request},
-    http::{Method, header},
+    http::{HeaderValue, Method, header},
     middleware::from_fn_with_state,
     routing::get,
 };
 use tower_http::{
     cors::CorsLayer,
+    set_header::SetResponseHeaderLayer,
     trace::{DefaultOnResponse, TraceLayer},
 };
 use tracing::{Level, Span};
@@ -19,23 +21,36 @@ use tracing::{Level, Span};
 use crate::{
     config::FrontendOrigin, database::DataStores, error::ApiError,
     middleware::origin::require_frontend_origin, security::session::SessionCookie,
+    storage::Storage, videos::processor::ProcessingSignal,
 };
 
-/// Every JSON body so far is a small form.
+/// Every JSON body is a small form: video files go straight to storage.
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
 /// What handlers and extractors share.
 #[derive(Clone)]
 pub struct AppState {
     pub stores: DataStores,
+    pub storage: Storage,
+    pub processing: ProcessingSignal,
+    pub max_upload_bytes: i64,
     pub session_cookie: SessionCookie,
     frontend_origin: FrontendOrigin,
 }
 
 impl AppState {
-    pub fn new(stores: DataStores, frontend_origin: FrontendOrigin) -> Self {
+    pub fn new(
+        stores: DataStores,
+        storage: Storage,
+        processing: ProcessingSignal,
+        max_upload_bytes: i64,
+        frontend_origin: FrontendOrigin,
+    ) -> Self {
         Self {
             stores,
+            storage,
+            processing,
+            max_upload_bytes,
             session_cookie: SessionCookie::new(&frontend_origin),
             frontend_origin,
         }
@@ -45,6 +60,12 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
         .nest("/auth", auth::routes())
+        .nest("/videos", videos::routes())
+        // These answers belong to one user: no cache may keep them.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(from_fn_with_state(
             state.frontend_origin.clone(),
@@ -66,7 +87,7 @@ fn cors(frontend: &FrontendOrigin) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(frontend.header().clone())
         .allow_credentials(true)
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([header::CONTENT_TYPE])
 }
 
