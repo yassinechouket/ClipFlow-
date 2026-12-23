@@ -25,10 +25,14 @@ pub async fn register(
     let email = Email::parse(&request.email);
     let weakness = password::weakness(&request.password, email.as_ref());
     let (Some(email), None) = (&email, &weakness) else {
-        return Err(ApiError::Validation(FieldErrors {
-            email: email.is_none().then_some("must be a valid email address"),
-            password: weakness,
-        }));
+        let mut errors = FieldErrors::new();
+        if email.is_none() {
+            errors.insert("email", "must be a valid email address".to_owned());
+        }
+        if let Some(weakness) = weakness {
+            errors.insert("password", weakness);
+        }
+        return Err(ApiError::Validation(errors));
     };
 
     let password_hash = password::hash(request.password).await?;
